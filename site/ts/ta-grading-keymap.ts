@@ -128,6 +128,15 @@ window.onkeydown = function (e) {
         return;
     } // disable keyboard event when typing to textarea/input (including shadow DOM inputs)
 
+    if (
+        isAnnotationEditorVisible()
+        && (e.key === 'Delete' || e.key === 'Backspace')
+        && window.deleteSelectedAnnotationMarkers?.()
+    ) {
+        e.preventDefault();
+        return;
+    }
+
     const codeName = eventToKeyCode(e);
 
     for (let i = 0; i < keymap.length; i++) {

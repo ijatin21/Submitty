@@ -15,6 +15,8 @@ const twoMarkerState = {
     ],
 };
 
+let deferRestoreState = false;
+
 class MockMarkerArea extends HTMLElement {
     constructor() {
         super();
@@ -22,6 +24,11 @@ class MockMarkerArea extends HTMLElement {
         this.undoStack = [];
         this.editors = [];
         this.selectedMarkerEditors = [];
+        this.createdMarkers = [];
+        this.deletedMarkers = [];
+        this.selectedMode = false;
+        this.deletedSelectedMarkers = false;
+        this.pendingRestore = null;
     }
 
     connectedCallback() {
@@ -33,6 +40,14 @@ class MockMarkerArea extends HTMLElement {
     }
 
     restoreState(state, addUndoStep = true) {
+        if (deferRestoreState) {
+            this.pendingRestore = { state: JSON.parse(JSON.stringify(state)), addUndoStep };
+            return;
+        }
+        this.applyRestore(state, addUndoStep);
+    }
+
+    applyRestore(state, addUndoStep = true) {
         this.state = JSON.parse(JSON.stringify(state));
         this.editors = (this.state.markers || []).map((marker) => ({ marker }));
         this.selectedMarkerEditors = [];
@@ -43,10 +58,45 @@ class MockMarkerArea extends HTMLElement {
         this.dispatchEvent(new CustomEvent('arearestorestate', { detail: { markerArea: this } }));
     }
 
+    createMarker(type) {
+        this.createdMarkers.push(type);
+        this.dispatchEvent(new CustomEvent('markercreating', {
+            detail: { markerArea: this, markerEditor: { marker: { typeName: type } } },
+        }));
+    }
+
+    switchToSelectMode() {
+        this.selectedMode = true;
+    }
+
+    deleteMarker(markerEditor) {
+        const index = this.editors.indexOf(markerEditor);
+        if (index === -1) {
+            return;
+        }
+        this.deletedMarkers.push(markerEditor);
+        this.editors.splice(index, 1);
+        this.state = {
+            ...this.state,
+            markers: this.editors.map((editor) => editor.marker),
+        };
+        this.selectedMarkerEditors = this.selectedMarkerEditors.filter((item) => item !== markerEditor);
+        this.dispatchEvent(new CustomEvent('areastatechange', { detail: { markerArea: this } }));
+        this.dispatchEvent(new CustomEvent('markerdelete', {
+            detail: { markerArea: this, markerEditor },
+        }));
+    }
+
+    deleteSelectedMarkers() {
+        this.deletedSelectedMarkers = true;
+        const selected = [...this.selectedMarkerEditors];
+        selected.forEach((editor) => this.deleteMarker(editor));
+    }
+
     undo() {
         if (this.undoStack.length > 0) {
             const previousState = this.undoStack.pop();
-            this.restoreState(previousState, false);
+            this.applyRestore(previousState, false);
         }
     }
 }
@@ -123,7 +173,9 @@ async function flushReady() {
 }
 
 beforeEach(async () => {
+    deferRestoreState = false;
     window.cleanupAnnotationEditor();
+    localStorage.clear();
     prepareImageViewer();
     Object.defineProperty(window, 'markerjs3', {
         configurable: true,
@@ -404,4 +456,98 @@ test('discard waits for an in-flight save before restoring the baseline', async 
 
     expect(editor.markerArea.getState()).toEqual(twoMarkerState);
     expect(document.getElementById('global-annotation-editor-wrapper').style.display).toBe('none');
+});
+
+test('restores saved tool after initial restoreState finishes', () => {
+    deferRestoreState = true;
+    localStorage.setItem('image-annotation-tool', 'ArrowMarker');
+
+    window.addAnnotations();
+
+    const editor = document.getElementById('global-annotation-editor');
+    expect(localStorage.getItem('image-annotation-active')).toBe('true');
+    expect(editor.markerArea.createdMarkers).toEqual([]);
+
+    const pending = editor.markerArea.pendingRestore;
+    deferRestoreState = false;
+    editor.markerArea.applyRestore(pending.state, pending.addUndoStep);
+    expect(editor.markerArea.createdMarkers).toEqual(['ArrowMarker']);
+});
+
+test('remembers the chosen marker tool and reopens for the next student without storing CustomImageMarker', async () => {
+    window.addAnnotations();
+    const firstEditor = document.getElementById('global-annotation-editor');
+    firstEditor.markerArea.createMarker('FreehandMarker');
+    expect(localStorage.getItem('image-annotation-tool')).toBe('FreehandMarker');
+
+    firstEditor.markerArea.createMarker('CustomImageMarker');
+    expect(localStorage.getItem('image-annotation-tool')).toBe('FreehandMarker');
+
+    prepareImageViewer();
+    window.initImageAnnotation('g1', 'u2', 'grader1', 'next-exam.png', 'next-exam.png', 'token', false, {
+        grader1: JSON.stringify(initialState),
+    });
+    await flushReady();
+
+    const secondEditor = document.getElementById('global-annotation-editor');
+    expect(secondEditor).toBeInstanceOf(MockAnnotationEditor);
+    expect(secondEditor.markerArea.createdMarkers).toEqual(['FreehandMarker']);
+});
+
+test('supports single-mark Eraser mode and Delete-key deletion of selected markers', async () => {
+    const ajax = jest.spyOn($, 'ajax').mockImplementation((options) => {
+        options.success({ status: 'success' });
+        return {};
+    });
+    prepareImageViewer();
+    window.initImageAnnotation('g1', 'u1', 'grader1', 'exam.png', 'exam.png', 'token', false, {
+        grader1: JSON.stringify(twoMarkerState),
+    });
+    await flushReady();
+
+    window.addAnnotations();
+    const editor = document.getElementById('global-annotation-editor');
+    const eraserButton = document.querySelector('[data-annotation-action="eraser"]');
+    eraserButton.click();
+
+    expect(eraserButton.getAttribute('aria-pressed')).toBe('true');
+    expect(document.getElementById('annotation-editor-status').textContent).toContain('Eraser active');
+
+    const firstMarkerEditor = editor.markerArea.editors[0];
+    editor.markerArea.dispatchEvent(new CustomEvent('markerselect', {
+        detail: { markerArea: editor.markerArea, markerEditor: firstMarkerEditor },
+    }));
+    await flushMicrotasks();
+
+    expect(editor.markerArea.deletedMarkers).toEqual([firstMarkerEditor]);
+    expect(editor.markerArea.getState().markers).toHaveLength(1);
+
+    editor.markerArea.createMarker('FreehandMarker');
+    expect(eraserButton.getAttribute('aria-pressed')).toBe('false');
+
+    const remainingMarkerEditor = editor.markerArea.editors[0];
+    editor.markerArea.selectedMarkerEditors = [remainingMarkerEditor];
+    expect(window.deleteSelectedAnnotationMarkers()).toBe(true);
+    expect(editor.markerArea.deletedSelectedMarkers).toBe(true);
+    expect(editor.markerArea.getState().markers).toHaveLength(0);
+    expect(window.deleteSelectedAnnotationMarkers()).toBe(false);
+
+    window.cleanupAnnotationEditor();
+    await flushMicrotasks();
+    expect(ajax).toHaveBeenCalled();
+});
+
+test('stays usable when localStorage throws', () => {
+    jest.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+        throw new DOMException('Blocked', 'SecurityError');
+    });
+    jest.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+        throw new DOMException('Blocked', 'SecurityError');
+    });
+    jest.spyOn(Storage.prototype, 'removeItem').mockImplementation(() => {
+        throw new DOMException('Blocked', 'SecurityError');
+    });
+
+    expect(() => window.addAnnotations()).not.toThrow();
+    expect(document.getElementById('global-annotation-editor')).toBeInstanceOf(MockAnnotationEditor);
 });
